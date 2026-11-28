@@ -1,0 +1,226 @@
+# ============================================================================
+# GbileWatch - behaviour configuration
+#
+# Everything here is hot-reloaded at the start of each poll cycle, so you can
+# edit this file on a running agent without restarting it.
+# ============================================================================
+
+identity:
+  ministry_name: "Peace House Ministry"
+  # Appended to replies so the account is always identifiable as official.
+  # Set to "" to disable - only do that if the account's own display name
+  # already makes the official affiliation obvious to a reader.
+  signature: "- Peace House team"
+  # Given to Claude so it knows who is speaking.
+  voice_note: >
+    You write on behalf of the official account of Bro Gbile Akanni's
+    ministry (Peace House, Gboko, Benue State, Nigeria). You are a member of
+    the ministry's media team. You are not Bro Gbile himself and must never
+    write as though you were him.
+
+collect:
+  poll_interval_minutes: 15
+  # Posts older than this are never replied to.
+  max_post_age_hours: 48
+  # How far back each poll looks on top of the stored cursor. The overlap
+  # guards against clock skew and late-indexed posts; duplicates are dropped.
+  lookback_overlap_minutes: 10
+  max_items_per_platform_per_cycle: 120
+
+filters:
+  min_text_length: 8
+  spam:
+    max_links: 2
+    max_hashtags: 8
+    max_mentions: 6
+    max_emoji_ratio: 0.35
+    max_caps_ratio: 0.7
+    min_unique_word_ratio: 0.4
+  bots:
+    # Author display-name / handle substrings that mark a bot or promo account.
+    name_blocklist:
+      - "bot"
+      - "giveaway"
+      - "promo"
+      - "followback"
+      - "crypto"
+      - "betting"
+      - "forex"
+    # Only applied where the platform actually gives us a follower count.
+    min_author_followers: 5
+  minors:
+    # IMPORTANT: no platform API exposes a user's age. This is a best-effort
+    # text heuristic over the post and display name. It catches self-declared
+    # minors and nothing more. See the "Known limits" section of the README.
+    enabled: true
+    self_description_patterns:
+      - '\b(1[0-7]|[1-9])\s*(yrs?|years?)\s*old\b'
+      - '\bi am (1[0-7]|[1-9])\b'
+      - '\bi''m (1[0-7]|[1-9])\b'
+      - '\bjss\s*[123]\b'
+      - '\bsss?\s*[123]\b'
+      - '\b(primary|secondary)\s+school\b'
+      - '\bclass of 20[3-9][0-9]\b'
+      - '\bteen(ager)?\b'
+    name_patterns:
+      - '\b1[0-7]\s*yo\b'
+      - '\bkiddie\b'
+
+classify:
+  # "auto" uses the model/deployment named in .env (AZURE_CLAUDE_DEPLOYMENT on
+  # Azure, otherwise the first-party default). Put an explicit model id here
+  # only if you want this stage on a different model from the drafting stage.
+  model: "auto"
+  # Ignored automatically on models that reject it (Sonnet 4.5 and older).
+  effort: "low"
+  max_tokens: 4096
+  # Below this confidence the draft is flagged on the dashboard and can never
+  # auto-post, whatever the autopost settings say.
+  min_confidence: 0.6
+
+draft:
+  model: "auto"
+  # Ignored automatically on models that reject it (Sonnet 4.5 and older).
+  effort: "high"
+  max_tokens: 8192
+  max_sentences: 2
+  max_chars: 400
+  # Reject a draft too similar to any reply already sent in this window.
+  similarity_window_days: 60
+  max_similarity: 0.72
+  # At most this share of recent replies may contain an official link.
+  resource_link_max_ratio: 0.34
+  # Categories we draft a reply for.
+  act_on_categories:
+    - testimony_or_praise
+    - sincere_question
+    - sermon_clip_or_share
+    - criticism_or_debate
+  # Categories we never reply to at all.
+  ignore_categories:
+    - hate_or_troll
+    - political_bait
+    - unrelated
+
+review:
+  # The dashboard is the approval surface.
+  # "dashboard" | "dashboard+telegram" (telegram = notifications only,
+  # approval always happens on the dashboard).
+  channel: "dashboard"
+  # Drafts not reviewed within this window expire - the post is stale by then.
+  draft_ttl_hours: 36
+  # Drafts per dashboard page.
+  page_size: 25
+
+autopost:
+  # ---------------------------------------------------------------------
+  # OFF on day one, by design. Every draft waits for a human on the
+  # dashboard. When you are satisfied after ~2 weeks of real decisions,
+  # set enabled: true and move `not_before` to today. No code changes.
+  # ---------------------------------------------------------------------
+  enabled: false
+  # Auto-posting refuses to run before this date even if enabled: true.
+  not_before: "2099-01-01"
+  # Only these may ever auto-post. `criticism_or_debate` and
+  # `sincere_question` are rejected here in code even if you add them.
+  categories:
+    - testimony_or_praise
+    - sermon_clip_or_share
+  # Quality gate measured over the trailing window of real human decisions.
+  gate:
+    min_reviewed_drafts: 60
+    min_approval_rate: 0.9
+    max_edit_rate: 0.25
+    window_days: 14
+  # An auto-posted reply must also clear this classifier confidence.
+  min_confidence: 0.85
+
+limits:
+  # Per platform, per rolling 24h.
+  max_replies_per_platform_per_day: 20
+  # Minimum gap between two replies on the same platform.
+  min_seconds_between_replies: 180
+  max_replies_per_post: 1
+  max_replies_per_author_per_day: 1
+  circuit_breaker:
+    error_threshold: 3
+    cooldown_minutes: 60
+    # Any of these halts the platform immediately and needs a human to run
+    # `gbilewatch resume --platform <name>`.
+    hard_stop_statuses: [401, 403, 429]
+
+platforms:
+  youtube:
+    enabled: true
+    # Default Google project allowance is 10,000 units/day.
+    daily_quota_units: 9000
+    # Held back so a burst of searches can never starve replies.
+    reserve_units_for_replies: 1500
+    search_order: "date"
+    search_results_per_query: 25
+    watch_own_channel_comments: true
+    own_channel_video_limit: 15
+
+  x:
+    # Connector is complete; enable once you have the credentials.
+    enabled: false
+    max_results_per_query: 50
+
+  facebook:
+    # Connector is complete; enable once you have the credentials.
+    enabled: false
+    graph_api_version: "v23.0"
+    # Facebook has no public-post search. We only read:
+    #   - the ministry Page's own posts and their comments
+    #   - content tagging/mentioning the Page  (/{page-id}/tagged)
+    #   - Pages and Groups listed in .env that the Page has access to
+    sources:
+      own_posts: true
+      tagged: true
+      watch_pages: true
+      watch_groups: true
+    own_post_limit: 25
+    comments_per_post_limit: 50
+
+claims:
+  # A draft containing any of these is discarded before a reviewer ever sees
+  # it, and the attempt is logged. Guards the "no false claims, no miracle or
+  # healing claims" rule, plus money/DM solicitation.
+  banned_patterns:
+    - '(?i)\bwill be healed\b'
+    - '(?i)\bwill heal you\b'
+    - '(?i)\byou are healed\b'
+    - '(?i)\bhealing is yours\b'
+    - '(?i)\bguarantee[ds]?\b'
+    - '(?i)\bmiracle\b'
+    - '(?i)\bmiraculous\b'
+    - '(?i)\bcure[sd]?\b'
+    - '(?i)\bprophesy\b'
+    - '(?i)\bGod told me\b'
+    - '(?i)\bthe Lord told me to tell you\b'
+    - '(?i)\bsow a seed\b'
+    - '(?i)\bsend (money|a gift|your account)\b'
+    - '(?i)\bdonate\b'
+    - '(?i)\baccount (number|details)\b'
+    - '(?i)\bwhatsapp me\b'
+    - '(?i)\bdm me\b'
+    - '(?i)\bbro gbile (said|says) that you\b'
+  # Allowed, but the dashboard shows a flag so the reviewer looks closer.
+  warn_patterns:
+    - '(?i)\banointing\b'
+    - '(?i)\bdeliverance\b'
+    - '(?i)\bbreakthrough\b'
+    - '(?i)\bfavour\b'
+
+stop_requests:
+  # An inbound post matching any of these puts its author on the
+  # do-not-engage list permanently.
+  patterns:
+    - '(?i)\b(stop|quit)\s+(replying|commenting|tagging|messaging|contacting)\b'
+    - '(?i)\bleave me alone\b'
+    - '(?i)\bdon''?t\s+(reply|respond|contact|message|tag)\s+me\b'
+    - '(?i)\bstop (replying|contacting|messaging) me\b'
+    - '(?i)\bunsubscribe\b'
+    - '(?i)\bremove me\b'
+    - '(?i)\bnot interested\b'
+    - '(?i)\bblock(ed|ing)? (you|this account)\b'

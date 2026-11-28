@@ -1,0 +1,9 @@
+# ============================================================================
+# GbileWatch - specific posts you want watched directly
+#
+# Managed with: python -m gbilewatch target add|list|remove
+# Comments on every target run through the same pipeline as anything the
+# keyword search finds: filter -> classify -> draft -> your approval.
+# ============================================================================
+
+targets: []

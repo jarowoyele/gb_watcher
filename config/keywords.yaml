@@ -1,0 +1,92 @@
+# ============================================================================
+# GbileWatch - keyword / match configuration
+# Edit freely; reloaded on every poll cycle, no restart needed.
+# ============================================================================
+
+# Phrases that, on their own, are a strong enough signal to pull a post in.
+# Matching is case-insensitive and accent/punctuation insensitive.
+primary:
+  - "Gbile Akanni"
+  - "Bro Gbile"
+  - "Brother Gbile"
+  - "Peace House"
+
+# Common misspellings and transliterations.
+variants:
+  - "Gbile Akani"
+  - "Gbille Akanni"
+  - "Gbille Akani"
+  - "Gbile Akkani"
+  - "Gbire Akanni"
+  - "Gbilе Akanni"      # Cyrillic 'е' homoglyph, seen in copy-paste
+  - "Bro. Gbile"
+  - "Bros Gbile"
+  - "Baba Gbile"
+  - "Pastor Gbile"
+  - "Gbile Akanni's"
+  - "Akanni Gbile"
+
+# Hashtags (the leading '#' is optional in the config).
+hashtags:
+  - "#GbileAkanni"
+  - "#BroGbile"
+  - "#BrotherGbile"
+  - "#PeaceHouse"
+  - "#PeaceHouseGboko"
+  - "#GbileAkanniSermons"
+
+# Single tokens that are too generic alone. A post matches only when one of
+# these appears together with one of `weak_context` below.
+# ("Gbile" alone is a Yoruba word fragment / common name; "Peace House" alone
+#  is a very common building name.)
+weak:
+  - "Gbile"
+  - "Akanni"
+
+weak_context:
+  - "sermon"
+  - "message"
+  - "teaching"
+  - "preaching"
+  - "preacher"
+  - "ministry"
+  - "discipleship"
+  - "Peace House"
+  - "Gboko"
+  - "Benue"
+  - "Bible"
+  - "scripture"
+  - "church"
+  - "brethren"
+  - "retreat"
+  - "convention"
+
+# A post is dropped outright if it matches one of these, even if a keyword
+# also matched. Keeps the queue free of obvious noise and bait.
+exclude:
+  - "crypto"
+  - "forex signal"
+  - "betting"
+  - "sportybet"
+  - "1xbet"
+  - "loan app"
+  - "sex"
+  - "porn"
+  - "whatsapp group link"
+  - "follow back"
+  - "f4f"
+  - "giveaway winner"
+
+# YouTube `search.list` q= strings. Keep these few: each search costs
+# 100 of the 10,000 daily quota units.
+youtube_search_queries:
+  - "Gbile Akanni"
+  - "Bro Gbile Akanni sermon"
+  - "Peace House Gboko"
+
+# X API v2 recent-search queries. One request per query per cycle.
+# `-is:retweet` keeps retweets out; we reply to originals only.
+x_search_queries:
+  - '"Gbile Akanni" -is:retweet lang:en'
+  - '("Bro Gbile" OR "Brother Gbile") -is:retweet'
+  - '(#GbileAkanni OR #BroGbile OR #PeaceHouse) -is:retweet'

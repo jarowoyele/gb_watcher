@@ -1,0 +1,52 @@
+# ============================================================================
+# GbileWatch - official links a reply may include
+#
+# A link is only ever added when the classifier says a resource genuinely fits
+# what the person asked, AND at least one entry below is marked ready: true.
+#
+# Link insertion is DISABLED while every entry is ready: false - which is the
+# state this file ships in. Fill in the real URLs, flip ready to true, and
+# replies may start including them. Nothing will ever post a TODO URL.
+# ============================================================================
+
+resources:
+  - id: youtube_channel
+    ready: false
+    title: "Official YouTube channel"
+    url: "TODO-https://www.youtube.com/@..."
+    # Free-text; Claude reads this to decide whether the link fits the post.
+    use_when: >
+      Someone asks where to find sermons, messages or recordings, or asks for
+      more of a clip they just watched.
+
+  - id: website
+    ready: false
+    title: "Peace House website"
+    url: "TODO-https://..."
+    use_when: >
+      Someone asks about the ministry itself, Peace House, retreats, the
+      programme calendar, or how to make contact.
+
+  - id: discipleship_series
+    ready: false
+    title: "Discipleship teaching series"
+    url: "TODO-https://..."
+    use_when: >
+      Someone asks a sincere question about discipleship, Christian growth or
+      following Christ, and a full teaching would serve them better than a
+      two-sentence answer.
+
+  - id: books_and_materials
+    ready: false
+    title: "Books and written materials"
+    url: "TODO-https://..."
+    use_when: >
+      Someone asks about a book, a written message, or printed materials.
+
+  - id: programme_calendar
+    ready: false
+    title: "Programmes and retreat calendar"
+    url: "TODO-https://..."
+    use_when: >
+      Someone asks when the next programme, retreat or convention is, or how
+      to attend.

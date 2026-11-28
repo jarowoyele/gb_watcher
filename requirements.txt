@@ -1,0 +1,18 @@
+# Core
+anthropic>=1.0.0
+pydantic>=2.7
+PyYAML>=6.0
+python-dotenv>=1.0
+APScheduler>=3.10
+requests>=2.32
+
+# YouTube Data API v3
+google-api-python-client>=2.130
+google-auth>=2.30
+google-auth-oauthlib>=1.2
+
+# X (Twitter) API v2 - OAuth 1.0a user context for writes
+requests-oauthlib>=2.0
+
+# Optional web dashboard (alternative to the Telegram reviewer)
+Flask>=3.0
