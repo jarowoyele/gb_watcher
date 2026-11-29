@@ -1,0 +1,77 @@
+# Drives GbileWatch's poll/dispatch cycle by calling the deployed Vercel
+# endpoints on a schedule.
+#
+# Why this instead of vercel.json's native `crons`: Vercel's Hobby plan
+# restricts Cron Jobs to once per day - a `*/15 * * * *` entry fails the
+# deployment outright on Hobby. A plain authenticated HTTP call from GitHub
+# Actions works the same on every plan and needs no Vercel-side cron config
+# at all, so this is the deploy-anywhere default. If the project is on a
+# Vercel Pro plan or above and you would rather have Vercel trigger itself,
+# add a `crons` array to vercel.json instead (see README) and disable this
+# workflow.
+#
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   GBILEWATCH_BASE_URL   e.g. https://gb-watcher.vercel.app
+#   CRON_SECRET           the same value set in the Vercel project's env vars
+#
+# GitHub Actions does not guarantee a scheduled run fires at the exact
+# minute - a few minutes of jitter under load is normal and harmless here:
+# the pipeline is idempotent (unique post ids, a per-reply spacing check done
+# fresh on every dispatch) and happily picks up wherever it left off.
+
+name: GbileWatch schedule
+
+on:
+  schedule:
+    # Poll every 15 minutes - matches collect.poll_interval_minutes in
+    # config/settings.yaml. Keep the two in sync if you change either.
+    - cron: "*/15 * * * *"
+    # Dispatch every 5 minutes - finer than the 3-minute minimum reply gap in
+    # config/settings.yaml, so the gap itself (checked fresh in the function,
+    # against the database) is what actually paces replies, not this cadence.
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}  # lets you trigger either step manually from the Actions tab
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Poll for new posts and draft replies
+        if: github.event.schedule == '*/15 * * * *' || github.event_name == 'workflow_dispatch'
+        run: |
+          code=$(curl -sS -o /tmp/poll.json -w '%{http_code}' \
+            -X POST "${GBILEWATCH_BASE_URL%/}/api/cron/poll" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            --max-time 290)
+          echo "HTTP $code"
+          cat /tmp/poll.json
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::poll endpoint returned $code"
+            exit 1
+          fi
+        env:
+          GBILEWATCH_BASE_URL: ${{ secrets.GBILEWATCH_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+
+      - name: Send any approved replies
+        if: github.event.schedule == '*/5 * * * *' || github.event_name == 'workflow_dispatch'
+        run: |
+          code=$(curl -sS -o /tmp/dispatch.json -w '%{http_code}' \
+            -X POST "${GBILEWATCH_BASE_URL%/}/api/cron/dispatch" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            --max-time 55)
+          echo "HTTP $code"
+          cat /tmp/dispatch.json
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::dispatch endpoint returned $code"
+            exit 1
+          fi
+        env:
+          GBILEWATCH_BASE_URL: ${{ secrets.GBILEWATCH_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}

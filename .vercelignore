@@ -1,0 +1,11 @@
+# Keep the deployment small and free of anything local.
+.env
+data/
+secrets/
+tests/
+scripts/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/

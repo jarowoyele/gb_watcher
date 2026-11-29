@@ -209,11 +209,11 @@ def test_stale_drafts_expire(pipeline, db):
     pipeline.run_cycle("youtube")
     draft_id = db.pending_drafts()[0]["id"]
 
-    db.conn.execute(
+    db.store.execute(
         "UPDATE drafts SET created_at = ? WHERE id = ?",
         (iso(utcnow() - timedelta(hours=72)), draft_id),
     )
-    db.conn.commit()
+    db.store.commit()
 
     assert db.expire_stale_drafts(36) == 1
     assert db.get_draft(draft_id)["status"] == "expired"

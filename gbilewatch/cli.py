@@ -480,6 +480,39 @@ def cmd_target(args, config: Config, db: Database) -> int:
     return 1
 
 
+def cmd_youtube_token(args, config: Config, db: Database) -> int:
+    """Push the local OAuth token file into the database.
+
+    Needed once after `scripts/youtube_auth.py`, and again any time that
+    script is re-run on your machine. On Vercel the filesystem is wiped
+    between invocations, so the token has to live in the database (or in
+    the YOUTUBE_OAUTH_TOKEN_JSON env var) for posting to work there - see
+    YouTubeConnector._token_json in gbilewatch/platforms/youtube.py.
+    """
+    from .config import env
+
+    path_str = args.file or env("YOUTUBE_OAUTH_TOKEN_FILE", "secrets/token_youtube.json")
+    path = Path(path_str)
+    if not path.exists():
+        print("No token file at %s" % path)
+        print("Run scripts/youtube_auth.py first.")
+        return 1
+
+    payload = path.read_text(encoding="utf-8")
+    try:
+        import json
+
+        json.loads(payload)
+    except ValueError as exc:
+        print("%s does not contain valid JSON: %s" % (path, exc))
+        return 1
+
+    db.set_kv("youtube_oauth_token", payload)
+    print("Stored the token from %s in the database." % path)
+    print("The deployed agent will read it from there and refresh it as needed.")
+    return 0
+
+
 def cmd_test_draft(args, config: Config, db: Database) -> int:
     """Classify and draft a reply to text typed on the command line.
 
@@ -686,6 +719,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_target_remove = target_sub.add_parser("remove")
     p_target_remove.add_argument("ref", help="platform:id, or just the id")
 
+    p_ytoken = sub.add_parser(
+        "youtube-token",
+        help="push the local YouTube OAuth token into the database "
+             "(needed for a deployed agent, whose filesystem is ephemeral)",
+    )
+    ytoken_sub = p_ytoken.add_subparsers(dest="youtube_token_action", required=True)
+    p_ytoken_push = ytoken_sub.add_parser("push")
+    p_ytoken_push.add_argument("--file", help="defaults to YOUTUBE_OAUTH_TOKEN_FILE in .env")
+
     p_test = sub.add_parser("test-draft",
                             help="classify and draft a reply to text you type")
     p_test.add_argument("text")
@@ -709,6 +751,7 @@ HANDLERS = {
     "resume": cmd_resume,
     "block": cmd_block,
     "target": cmd_target,
+    "youtube-token": cmd_youtube_token,
     "test-draft": cmd_test_draft,
 }
 

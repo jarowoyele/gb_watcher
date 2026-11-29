@@ -28,6 +28,7 @@ from .models import (
     Classification,
     Post,
     iso,
+    parse_iso,
     utcnow,
 )
 from .platforms import Connector, PlatformError, build_connector
@@ -49,6 +50,9 @@ class CycleReport:
     auto_approved: int = 0
     discarded_unsafe: int = 0
     stop_requests: int = 0
+    # Posts stored but not yet classified, because this run ran out of time.
+    # The next run picks them up from the database.
+    deferred: int = 0
     errors: List[str] = field(default_factory=list)
 
     def bump(self, bucket: Dict[str, int], key: str) -> None:
@@ -66,6 +70,8 @@ class CycleReport:
             parts.append("unsafe=%d" % self.discarded_unsafe)
         if self.stop_requests:
             parts.append("stop_requests=%d" % self.stop_requests)
+        if self.deferred:
+            parts.append("deferred=%d" % self.deferred)
         if self.filtered:
             top = sorted(self.filtered.items(), key=lambda kv: -kv[1])[:4]
             parts.append("filtered(%s)" % ", ".join("%s=%d" % kv for kv in top))
@@ -135,8 +141,19 @@ class Pipeline:
         self.db.set_kv(self._cursor_key(platform), iso(utcnow()))
 
     # ------------------------------------------------------------ main cycle
-    def run_cycle(self, platform: str) -> CycleReport:
-        """One full poll for one platform: collect through to queued drafts."""
+    def run_cycle(self, platform: str, time_budget: Optional[float] = None,
+                  max_posts: Optional[int] = None) -> CycleReport:
+        """One full poll for one platform: collect through to queued drafts.
+
+        `time_budget` (seconds) and `max_posts` bound the work done in a single
+        call, which is what makes this safe to run inside a serverless function
+        that will be killed at a fixed timeout. Anything not reached stays in
+        the database in state `new` and is processed by the next run, oldest
+        first - so bounding the work delays a reply but never loses a post.
+        """
+        import time
+
+        deadline = (time.monotonic() + time_budget) if time_budget else None
         report = CycleReport(platform=platform)
 
         halted, reason = self.db.is_platform_halted(platform)
@@ -205,7 +222,19 @@ class Pipeline:
             keepers.append(post)
 
         # ---- 3-6. classify, decide, draft, queue ----
-        for post in keepers:
+        # Oldest unprocessed posts first: a post left behind by an earlier
+        # timeout must not be starved by a steady stream of new ones.
+        queue = self._backlog(platform, exclude_ids={p.db_id for p in keepers})
+        queue.extend(keepers)
+        if max_posts is not None and len(queue) > max_posts:
+            report.deferred += len(queue) - max_posts
+            queue = queue[:max_posts]
+
+        for post in queue:
+            if deadline is not None and time.monotonic() >= deadline:
+                # Leave the rest in state 'new' for the next invocation.
+                report.deferred += 1
+                continue
             try:
                 self._process_post(post, report)
             except ClaudeRefusal as exc:
@@ -336,6 +365,42 @@ class Pipeline:
                 draft_id, classification.category, classification.confidence,
             )
         draft.db_id = draft_id
+
+    def _backlog(self, platform: str, exclude_ids=frozenset()) -> List[Post]:
+        """Posts stored earlier but never classified, oldest first."""
+        out: List[Post] = []
+        for row in self.db.posts_in_state("new", limit=200):
+            if row["platform"] != platform or row["id"] in exclude_ids:
+                continue
+            out.append(self._post_from_row(row))
+        return out
+
+    @staticmethod
+    def _post_from_row(row) -> Post:
+        """Rebuild a Post from its stored row."""
+        import json as _json
+
+        try:
+            keywords = _json.loads(row["matched_keywords"] or "[]")
+        except (ValueError, TypeError):
+            keywords = []
+        post = Post(
+            platform=row["platform"],
+            platform_post_id=row["platform_post_id"],
+            kind=row["kind"],
+            text=row["text"] or "",
+            url=row["url"] or "",
+            published_at=parse_iso(row["published_at"]),
+            author_id=row["author_id"] or "",
+            author_name=row["author_name"] or "",
+            author_followers=row["author_followers"],
+            parent_id=row["parent_id"] or "",
+            parent_title=row["parent_title"] or "",
+            from_target=bool(row["from_target"]),
+            matched_keywords=keywords,
+        )
+        post.db_id = row["id"]
+        return post
 
     # -------------------------------------------------------------- helpers
     def _previous_texts(self, platform: str) -> List[str]:

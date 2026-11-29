@@ -1,11 +1,15 @@
 """Shared test fixtures.
 
-Nothing here touches a network. The Claude client and the platform connectors
-are both stubbed, so the full pipeline can be exercised offline.
+Claude and the platform connectors are always stubbed - no network there.
+Storage defaults to a throwaway SQLite file. Pass --pg-url (or set
+GBILEWATCH_TEST_PG_URL) to run the same suite against a real Postgres
+instead, which is how the serverless/Postgres code path in db.py and
+store.py gets exercised rather than merely read.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -15,6 +19,13 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--pg-url", action="store", default=None,
+        help="Run the suite against this Postgres URL instead of SQLite.",
+    )
 
 from gbilewatch.config import Config, Resource, Target, load_config  # noqa: E402
 from gbilewatch.db import Database  # noqa: E402
@@ -33,8 +44,45 @@ def keywords() -> Dict[str, Any]:
 
 
 @pytest.fixture
-def config(tmp_path, settings, keywords) -> Config:
-    """The real shipped config, pointed at a temporary database."""
+def db_target(request, tmp_path):
+    """A SQLite path by default, or the Postgres URL from --pg-url / env.
+
+    A Postgres run gets its own schema per test so tests never see each
+    other's rows, and the schema is dropped afterwards.
+    """
+    pg_url = request.config.getoption("--pg-url") or os.environ.get(
+        "GBILEWATCH_TEST_PG_URL"
+    )
+    if not pg_url:
+        yield tmp_path / "test.sqlite3"
+        return
+
+    import re as _re
+    import psycopg
+
+    schema = "gbw_test_%s" % _re.sub(r"[^0-9A-Za-z_]", "_", request.node.name)[:48]
+    admin = psycopg.connect(pg_url, autocommit=True)
+    admin.execute('DROP SCHEMA IF EXISTS "%s" CASCADE' % schema)
+    admin.execute('CREATE SCHEMA "%s"' % schema)
+    admin.close()
+
+    from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+
+    parts = urlparse(pg_url)
+    query = dict(parse_qsl(parts.query))
+    query["options"] = "-csearch_path=%s" % schema
+    scoped = urlunparse(parts._replace(query=urlencode(query)))
+
+    yield scoped
+
+    admin = psycopg.connect(pg_url, autocommit=True)
+    admin.execute('DROP SCHEMA IF EXISTS "%s" CASCADE' % schema)
+    admin.close()
+
+
+@pytest.fixture
+def config(db_target, settings, keywords) -> Config:
+    """The real shipped config, pointed at a throwaway database."""
     return Config(
         settings=settings,
         keywords=keywords,
@@ -42,7 +90,7 @@ def config(tmp_path, settings, keywords) -> Config:
         targets=[],
         anthropic_api_key="test-key",
         dry_run=True,
-        db_path=tmp_path / "test.sqlite3",
+        db_path=db_target,
     )
 
 

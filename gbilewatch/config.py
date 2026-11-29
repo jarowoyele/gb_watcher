@@ -248,10 +248,7 @@ def load_config(config_dir: Optional[Path] = None) -> Config:
                 )
             )
 
-    db_raw = env("GBILEWATCH_DB_PATH", "data/gbilewatch.sqlite3")
-    db_path = Path(db_raw)
-    if not db_path.is_absolute():
-        db_path = PROJECT_ROOT / db_path
+    db_path = _resolve_db_target()
 
     return Config(
         settings=settings,
@@ -264,6 +261,30 @@ def load_config(config_dir: Optional[Path] = None) -> Config:
         db_path=db_path,
         log_level=env("GBILEWATCH_LOG_LEVEL", "INFO").upper(),
     )
+
+
+def _resolve_db_target():
+    """Where state lives: a Postgres URL in production, a SQLite file locally.
+
+    Checked in order, because each host names it differently: Neon and most
+    others use DATABASE_URL, Vercel Postgres injects POSTGRES_URL, and the
+    `_NON_POOLING` variants are what you want for schema work.
+    """
+    from .store import is_postgres_url
+
+    for name in ("GBILEWATCH_DATABASE_URL", "DATABASE_URL", "POSTGRES_URL",
+                 "POSTGRES_PRISMA_URL", "POSTGRES_URL_NON_POOLING"):
+        value = env(name)
+        if is_postgres_url(value):
+            return value
+
+    raw = env("GBILEWATCH_DB_PATH", "data/gbilewatch.sqlite3")
+    if is_postgres_url(raw):
+        return raw
+    path = Path(raw)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path
 
 
 def _resource_from_endpoint(endpoint: str) -> str:

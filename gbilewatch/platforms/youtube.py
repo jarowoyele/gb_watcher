@@ -19,7 +19,9 @@ budget held in the database.
 
 from __future__ import annotations
 
+import json
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..config import env
@@ -80,34 +82,81 @@ class YouTubeConnector(Connector):
             self._write_client = self._build(credentials=self._credentials())
         return self._write_client
 
-    def _have_oauth_token(self) -> bool:
-        from pathlib import Path
+    # ---- OAuth credential storage -------------------------------------
+    # On a serverless host the filesystem is ephemeral, so a refreshed token
+    # written to disk is lost. The token therefore lives in the `kv` table,
+    # with the local file and an env var as alternative sources:
+    #
+    #   1. YOUTUBE_OAUTH_TOKEN_JSON  - the whole JSON in one env var
+    #   2. the kv table              - written by `gbilewatch youtube-token push`
+    #   3. the local file            - what scripts/youtube_auth.py writes
+    #
+    # A refresh is persisted back to whichever durable stores are available.
+    KV_TOKEN_KEY = "youtube_oauth_token"
 
-        return bool(self.token_file) and Path(self.token_file).exists()
+    def _token_json(self) -> str:
+        from .. config import env as _env
+
+        inline = _env("YOUTUBE_OAUTH_TOKEN_JSON")
+        if inline:
+            return inline
+
+        stored = self.db.get_kv(self.KV_TOKEN_KEY)
+        if stored:
+            return stored
+
+        if self.token_file:
+            path = Path(self.token_file)
+            if path.exists():
+                return path.read_text(encoding="utf-8")
+        return ""
+
+    def _save_token_json(self, payload: str) -> None:
+        """Persist a refreshed token everywhere durable."""
+        try:
+            self.db.set_kv(self.KV_TOKEN_KEY, payload)
+        except Exception as exc:  # pragma: no cover - storage hiccup
+            log.warning("could not store the refreshed YouTube token: %s", exc)
+        if self.token_file:
+            try:
+                path = Path(self.token_file)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(payload, encoding="utf-8")
+            except OSError:
+                # Read-only filesystem on a serverless host. The kv copy above
+                # is the one that matters there.
+                pass
+
+    def _have_oauth_token(self) -> bool:
+        return bool(self._token_json())
 
     def _credentials(self):
-        from pathlib import Path
-
         try:
             from google.auth.transport.requests import Request
             from google.oauth2.credentials import Credentials
         except ImportError as exc:  # pragma: no cover
             raise NotConfigured("google-auth is not installed") from exc
 
-        if not self.token_file:
-            raise NotConfigured("YOUTUBE_OAUTH_TOKEN_FILE is not set in .env")
-        path = Path(self.token_file)
-        if not path.exists():
+        payload = self._token_json()
+        if not payload:
             raise NotConfigured(
-                "No YouTube OAuth token at %s - run: python scripts/youtube_auth.py"
-                % path
+                "No YouTube OAuth token available. Run "
+                "`python scripts/youtube_auth.py` locally, then "
+                "`python -m gbilewatch youtube-token push` to store it."
             )
 
-        creds = Credentials.from_authorized_user_file(str(path), SCOPES)
+        try:
+            info = json.loads(payload)
+        except ValueError as exc:
+            raise PlatformError(
+                "the stored YouTube OAuth token is not valid JSON", hard=True
+            ) from exc
+
+        creds = Credentials.from_authorized_user_info(info, SCOPES)
         if not creds.valid:
             if creds.expired and creds.refresh_token:
                 creds.refresh(Request())
-                path.write_text(creds.to_json(), encoding="utf-8")
+                self._save_token_json(creds.to_json())
             else:
                 raise PlatformError(
                     "YouTube OAuth credentials are invalid - re-run "

@@ -114,11 +114,11 @@ def test_one_reply_per_author_per_day(config, db):
     guard = LimitGuard(config, db)
     db.log_action("youtube", "reply_posted", author_id="UC_viewer")
     # Clear the spacing block so the author rule is what we are testing.
-    db.conn.execute(
+    db.store.execute(
         "UPDATE actions SET created_at = ?",
         (iso(utcnow() - timedelta(minutes=30)),),
     )
-    db.conn.commit()
+    db.store.commit()
     verdict = guard.can_reply("youtube", author_id="UC_viewer")
     assert not verdict.allowed and "author" in verdict.reason
 
@@ -129,11 +129,11 @@ def test_one_reply_per_post(config, db):
 
     post_id = db.insert_post(post, content_hash(post.text))
     db.log_action("youtube", "reply_posted", post_id=post_id, author_id="other")
-    db.conn.execute(
+    db.store.execute(
         "UPDATE actions SET created_at = ?",
         (iso(utcnow() - timedelta(minutes=30)),),
     )
-    db.conn.commit()
+    db.store.commit()
     verdict = LimitGuard(config, db).can_reply("youtube", post_id=post_id)
     assert not verdict.allowed and "already replied" in verdict.reason
 

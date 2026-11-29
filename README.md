@@ -86,43 +86,56 @@ nothing in the agent ever sleeps while holding a connection open.
 gb agent/
 ├── README.md
 ├── requirements.txt
-├── .env                      your real secrets (gitignored, already created)
-├── .env.example              the template to share with others
-├── .gitignore
+├── vercel.json                Vercel function config (no crons - see below)
+├── .env                       your real secrets (gitignored, already created)
+├── .env.example                the template to share with others
+├── .gitignore / .vercelignore / .gitattributes
 │
-├── config/                   everything you will actually edit
-│   ├── settings.yaml         behaviour: limits, categories, banned claims
-│   ├── keywords.yaml         names, misspellings, hashtags, search queries
-│   ├── resources.yaml        official links a reply may include (TODOs now)
-│   └── targets.yaml          specific posts you hand the agent yourself
+├── .github/workflows/
+│   └── gbilewatch-schedule.yml  drives the poll/dispatch schedule on any plan
+│
+├── api/                        Vercel serverless entry points
+│   ├── _bootstrap.py            shared setup, cron auth, the Postgres guard
+│   ├── index.py                 the dashboard (WSGI `app`)
+│   └── cron/
+│       ├── poll.py               collect -> classify -> draft (never posts)
+│       └── dispatch.py           send approved replies (the only one that posts)
+│
+├── config/                     everything you will actually edit
+│   ├── settings.yaml           behaviour: limits, categories, banned claims
+│   ├── keywords.yaml           names, misspellings, hashtags, search queries
+│   ├── resources.yaml          official links a reply may include (TODOs now)
+│   └── targets.yaml            specific posts you hand the agent yourself
 │
 ├── gbilewatch/
-│   ├── cli.py                every command
-│   ├── config.py             .env + YAML loading, provider and model choice
-│   ├── models.py             Post, Classification, Draft, categories
-│   ├── db.py                 SQLite schema, dedupe, limits, audit log
-│   ├── matching.py           normalisation, keyword matching, similarity
-│   ├── filters.py            the filter stage
-│   ├── claude_client.py      Anthropic SDK wrapper (Azure or first-party)
-│   ├── classifier.py         Claude classification + its prompt
-│   ├── drafter.py            Claude drafting + its prompt
-│   ├── safety.py             mechanical checks on every draft
-│   ├── limits.py             reply limits, circuit breaker, auto-post gate
-│   ├── pipeline.py           the workflow, and the dispatcher
-│   ├── scheduler.py          APScheduler wiring
+│   ├── cli.py                  every command
+│   ├── config.py               .env + YAML loading, provider and model choice
+│   ├── models.py                Post, Classification, Draft, categories
+│   ├── db.py                   schema, dedupe, limits, audit log (SQL only)
+│   ├── store.py                 SQLite <-> Postgres dialect adapter
+│   ├── matching.py              normalisation, keyword matching, similarity
+│   ├── filters.py                the filter stage
+│   ├── claude_client.py         Anthropic SDK wrapper (Azure or first-party)
+│   ├── classifier.py            Claude classification + its prompt
+│   ├── drafter.py               Claude drafting + its prompt
+│   ├── safety.py                 mechanical checks on every draft
+│   ├── limits.py                 reply limits, circuit breaker, auto-post gate
+│   ├── pipeline.py               the workflow, and the dispatcher (time-bounded)
+│   ├── scheduler.py              APScheduler wiring, for running locally
 │   ├── platforms/
-│   │   ├── base.py           the connector interface
-│   │   ├── youtube.py        Data API v3, with quota accounting
-│   │   ├── x_twitter.py      API v2 recent search + reply
-│   │   └── facebook.py       Graph API: own posts, /tagged, watched pages
+│   │   ├── base.py                the connector interface
+│   │   ├── youtube.py             Data API v3, quota accounting, DB-backed OAuth
+│   │   ├── x_twitter.py           API v2 recent search + reply
+│   │   └── facebook.py            Graph API: own posts, /tagged, watched pages
 │   └── review/
-│       └── dashboard.py      the approval dashboard
+│       └── dashboard.py           the approval dashboard
 │
 ├── scripts/
-│   └── youtube_auth.py       one-time OAuth, so the agent can post as you
+│   └── youtube_auth.py         one-time OAuth, so the agent can post as you
 │
-├── tests/                    80 tests, no network needed
-└── data/                     the SQLite database lives here (gitignored)
+├── tests/                      89 tests; run against SQLite by default,
+│                                against real Postgres with --pg-url
+└── data/                       the local SQLite database lives here (gitignored)
 ```
 
 ---
@@ -476,10 +489,25 @@ which is the reason the human review step exists.
 python -m pytest tests/ -q
 ```
 
-80 tests, no network and no API key needed — Claude and the platform connectors
+89 tests, no network and no API key needed — Claude and the platform connectors
 are both stubbed. They cover keyword matching, every filter rule, the safety
 checks, all four reply limits, the circuit breaker, the auto-post gate, the full
-pipeline end to end, and the dashboard's approve/reject/edit flows.
+pipeline end to end, the dashboard's approve/reject/edit flows, and the
+SQLite/Postgres storage adapter.
+
+Run the same suite against real Postgres (what production actually uses) with:
+
+```bash
+python -m pytest tests/ -q --pg-url "postgresql://user:pass@host/db"
+```
+
+Each test gets its own schema, dropped afterwards, so nothing collides and
+nothing lingers. A local Docker Postgres works fine for this:
+
+```bash
+docker run -d -e POSTGRES_PASSWORD=x -p 5432:5432 postgres:16-alpine
+python -m pytest tests/ -q --pg-url "postgresql://postgres:x@localhost:5432/postgres"
+```
 
 The ones worth knowing about:
 
@@ -490,6 +518,145 @@ The ones worth knowing about:
 - `test_stop_request_blocks_the_author_permanently`
 - `test_an_edited_reply_is_still_safety_checked` — a human cannot paste in a
   banned claim
+
+---
+
+## Deploying to Vercel
+
+GbileWatch runs on Vercel as three small functions:
+
+- `api/index.py` — the review dashboard (a plain Flask WSGI app)
+- `api/cron/poll.py` — collect, filter, classify, draft (never posts)
+- `api/cron/dispatch.py` — send approved replies (the only code path that publishes)
+
+### Why this needed real changes, not just a config file
+
+Three things about serverless hosting don't fit the original design, and I
+changed the code rather than paper over it:
+
+1. **No long-running process.** `scheduler.py`'s `BlockingScheduler` doesn't
+   exist on Vercel. The cron functions call `Pipeline.run_cycle()` and
+   `Dispatcher.dispatch_all()` directly instead — the same methods `gbilewatch
+   run` uses locally.
+2. **Ephemeral filesystem.** SQLite lives on local disk, and Vercel gives each
+   invocation a fresh one. The dedupe index, the 20/day counter, the
+   do-not-engage list — all of it would reset constantly, which is exactly how
+   an agent re-replies to the same post and blows past its limits. `db.py` now
+   talks to either SQLite or Postgres through `store.py`'s dialect adapter —
+   same SQL, same method names, nothing above that line changed. **Set
+   `DATABASE_URL` and the agent will refuse to start on Vercel without it**
+   (`api/_bootstrap.py`'s `require_persistent_storage`) rather than quietly
+   running with limits that don't hold.
+3. **Function timeouts.** A poll cycle that classifies and drafts fifty posts
+   can run for a while — each Claude call is a few seconds. `run_cycle()` now
+   takes a `time_budget` and stops cleanly before the deadline, leaving
+   anything unfinished in the database in state `new`. The next invocation
+   drains that backlog first, oldest post first, so bounding the work delays a
+   reply but never drops one.
+
+I ran the full test suite against a real Postgres container (not just SQLite)
+to check this, including the pipeline, the dispatcher and the dashboard end to
+end — 89 tests pass against both backends. `tests/conftest.py --pg-url` runs
+the whole suite against any Postgres URL you give it; a local Docker one works
+fine (`docker run -e POSTGRES_PASSWORD=x -p 5432:5432 postgres:16-alpine`).
+
+### Setup
+
+**1. A Postgres database.** [Neon](https://neon.tech) and
+[Supabase](https://supabase.com) both have a free tier that's plenty for this.
+Create a database, copy its connection string.
+
+**2. Deploy:**
+
+```bash
+npm i -g vercel      # if you don't have it
+vercel link          # connect this folder to a Vercel project
+vercel env add DATABASE_URL           production   # paste the Postgres URL
+vercel env add CRON_SECRET            production   # a random 32+ char string
+vercel env add DASHBOARD_TOKEN        production
+vercel env add AZURE_CLAUDE_API_KEY   production   # or ANTHROPIC_API_KEY
+vercel env add AZURE_CLAUDE_ENDPOINT  production
+vercel env add AZURE_CLAUDE_DEPLOYMENT production
+vercel env add YOUTUBE_API_KEY        production
+vercel env add YOUTUBE_MINISTRY_CHANNEL_ID production
+vercel --prod
+```
+
+Add every other variable from `.env.example` the same way (`FACEBOOK_*`,
+`X_*`, if you turn those platforms on). `CRON_SECRET` is what the two cron
+endpoints check before doing anything — without it they refuse every request.
+
+**3. The YouTube OAuth token.** Run `scripts/youtube_auth.py` locally (it needs
+a browser to sign in as the ministry channel), then push the result into the
+same Postgres database the deployment uses:
+
+```bash
+DATABASE_URL="<your Postgres URL>" python -m gbilewatch youtube-token push
+```
+
+The deployed agent reads the token from the database and refreshes it there
+when it expires — it never needs to write to Vercel's filesystem.
+
+**4. The schedule.** This is the one genuinely plan-sensitive part.
+
+> **Vercel's Hobby plan restricts Cron Jobs to once per day** — an entry like
+> `*/15 * * * *` in `vercel.json` fails the deployment outright, not just at
+> runtime. (Confirmed against Vercel's current docs while building this; it
+> was not in my training data.) I don't know which plan you're on, so
+> `vercel.json` ships with **no `crons` key at all** — it can't break your
+> deployment either way.
+
+Two ways to drive the schedule, pick one:
+
+- **Any plan — GitHub Actions (shipped, default).**
+  `.github/workflows/gbilewatch-schedule.yml` calls the two endpoints every 15
+  and 5 minutes using a plain authenticated HTTP request — Vercel's cron
+  restriction doesn't apply because Vercel isn't the one triggering it. Add
+  two repository secrets and it works immediately:
+
+  ```
+  Settings → Secrets and variables → Actions → New repository secret
+    GBILEWATCH_BASE_URL   = https://<your-project>.vercel.app
+    CRON_SECRET            = the same value you set in Vercel
+  ```
+
+- **Pro plan or above — Vercel's native Cron Jobs.** Disable the GitHub
+  Actions workflow (or just delete the file) and add this to `vercel.json`:
+
+  ```json
+  "crons": [
+    { "path": "/api/cron/poll", "schedule": "*/15 * * * *" },
+    { "path": "/api/cron/dispatch", "schedule": "*/3 * * * *" }
+  ]
+  ```
+
+  Vercel sends `Authorization: Bearer <CRON_SECRET>` automatically when that
+  project env var is set — no extra code needed on top of what's already in
+  `api/cron/`.
+
+Either way, the pacing the brief actually depends on — the 3-minute gap
+between replies, the 20/day cap — is enforced fresh inside the function on
+every call, checked against Postgres, not by the schedule's cadence. A trigger
+arriving early, late, or twice (GitHub Actions and Vercel Cron both say this
+can happen) simply finds nothing to do and returns.
+
+### After deploying
+
+```bash
+curl -X POST https://<your-project>.vercel.app/api/cron/poll \
+  -H "Authorization: Bearer <CRON_SECRET>"
+```
+
+should return JSON with `"ok": true`. Then open
+`https://<your-project>.vercel.app/` and sign in with the dashboard token to
+see the dashboard live.
+
+### What did not change
+
+The `python -m gbilewatch run` path on your own machine still works exactly as
+before, against the same SQLite file as always — `store.py` only takes the
+Postgres branch when it's handed a Postgres URL. You can develop locally
+against SQLite and deploy to Postgres with zero code changes, just the env var.
 
 ---
 

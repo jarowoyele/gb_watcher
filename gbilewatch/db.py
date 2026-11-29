@@ -1,20 +1,23 @@
-"""SQLite storage: dedupe, state machine, rate-limit accounting and the audit log.
+"""Storage: dedupe, the state machine, rate-limit accounting and the audit log.
 
 Every outbound action is written to `actions`, so the log answers "what did this
 agent post, when, and who approved it" without needing the platform APIs.
+
+Backed by SQLite locally and Postgres in production - `store.Store` hides the
+difference, so the SQL below is written once. See store.py for what it
+translates and why timestamps are TEXT in both.
 """
 
 from __future__ import annotations
 
 import json
-import sqlite3
-import threading
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .models import Classification, Draft, Post, iso, parse_iso, utcnow
+from .store import Store
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -141,50 +144,48 @@ OPEN_DRAFT_STATUSES = ("pending", "approved", "posted")
 
 
 class Database:
-    """Thread-local SQLite connections; safe for the scheduler + dashboard."""
+    """The agent's whole data layer.
 
-    def __init__(self, path: Path):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._local = threading.local()
+    Accepts either a SQLite path or a Postgres URL; everything above this line
+    behaves identically either way.
+    """
+
+    def __init__(self, target):
+        self.store = Store(target)
+        # Kept for the handful of callers and log lines that report location.
+        self.path = self.store.path
         self.migrate()
 
     # ---------------------------------------------------------------- plumbing
     @property
-    def conn(self) -> sqlite3.Connection:
-        conn = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = sqlite3.connect(str(self.path), timeout=30.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 30000")
-            self._local.conn = conn
-        return conn
+    def conn(self):
+        return self.store.conn
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.store.is_postgres
+
+    def describe(self) -> str:
+        return self.store.describe()
 
     @contextmanager
     def tx(self):
-        conn = self.conn
         try:
-            yield conn
-            conn.commit()
+            yield self.store
+            self.store.commit()
         except Exception:
-            conn.rollback()
+            self.store.rollback()
             raise
 
     def migrate(self) -> None:
-        with self.tx() as conn:
-            conn.executescript(SCHEMA)
+        self.store.apply_schema(SCHEMA)
 
     def close(self) -> None:
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            conn.close()
-            self._local.conn = None
+        self.store.close()
 
     # ------------------------------------------------------------------ kv
     def get_kv(self, key: str, default: Optional[str] = None) -> Optional[str]:
-        row = self.conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+        row = self.store.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
     def set_kv(self, key: str, value: str) -> None:
@@ -198,7 +199,7 @@ class Database:
 
     # ---------------------------------------------------------------- posts
     def post_exists(self, platform: str, platform_post_id: str) -> bool:
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT 1 FROM posts WHERE platform = ? AND platform_post_id = ?",
             (platform, platform_post_id),
         ).fetchone()
@@ -209,7 +210,7 @@ class Database:
 
         Catches the same comment copy-pasted under many different videos.
         """
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT 1 FROM posts WHERE platform = ? AND content_hash = ?",
             (platform, content_hash),
         ).fetchone()
@@ -223,13 +224,13 @@ class Database:
         filter_reason: str = "",
     ) -> Optional[int]:
         """Insert a post. Returns its row id, or None if already stored."""
-        with self.tx() as conn:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO posts "
-                "(platform, platform_post_id, kind, parent_id, parent_title, author_id, "
-                " author_name, author_followers, text, url, published_at, fetched_at, "
-                " content_hash, matched_keywords, from_target, state, filter_reason) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        with self.tx() as store:
+            return store.insert_or_ignore(
+                "posts",
+                ("platform", "platform_post_id", "kind", "parent_id", "parent_title",
+                 "author_id", "author_name", "author_followers", "text", "url",
+                 "published_at", "fetched_at", "content_hash", "matched_keywords",
+                 "from_target", "state", "filter_reason"),
                 (
                     post.platform,
                     post.platform_post_id,
@@ -250,9 +251,6 @@ class Database:
                     filter_reason,
                 ),
             )
-            if cur.rowcount == 0:
-                return None
-            return int(cur.lastrowid)
 
     def set_post_state(self, post_id: int, state: str, filter_reason: str = "") -> None:
         with self.tx() as conn:
@@ -262,20 +260,20 @@ class Database:
             )
 
     def get_post(self, post_id: int) -> Optional[sqlite3.Row]:
-        return self.conn.execute(
+        return self.store.execute(
             "SELECT * FROM posts WHERE id = ?", (post_id,)
         ).fetchone()
 
     def posts_in_state(self, state: str, limit: int = 200) -> List[sqlite3.Row]:
         return list(
-            self.conn.execute(
+            self.store.execute(
                 "SELECT * FROM posts WHERE state = ? ORDER BY id ASC LIMIT ?",
                 (state, limit),
             ).fetchall()
         )
 
     def already_replied_to_post(self, post_id: int) -> bool:
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT 1 FROM actions WHERE post_id = ? AND action = 'reply_posted'",
             (post_id,),
         ).fetchone()
@@ -283,7 +281,7 @@ class Database:
 
     def has_open_draft(self, post_id: int) -> bool:
         placeholders = ",".join("?" for _ in OPEN_DRAFT_STATUSES)
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT 1 FROM drafts WHERE post_id = ? AND status IN (%s)" % placeholders,
             (post_id,) + OPEN_DRAFT_STATUSES,
         ).fetchone()
@@ -291,11 +289,12 @@ class Database:
 
     # ------------------------------------------------------- classifications
     def insert_classification(self, post_id: int, c: Classification) -> int:
-        with self.tx() as conn:
-            cur = conn.execute(
-                "INSERT INTO classifications (post_id, category, confidence, reason, "
-                " resource_fits, suggested_resource_id, looks_like_minor, asks_to_stop, "
-                " model, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        with self.tx() as store:
+            return store.insert(
+                "classifications",
+                ("post_id", "category", "confidence", "reason", "resource_fits",
+                 "suggested_resource_id", "looks_like_minor", "asks_to_stop",
+                 "model", "created_at"),
                 (
                     post_id,
                     c.category,
@@ -309,10 +308,9 @@ class Database:
                     iso(utcnow()),
                 ),
             )
-            return int(cur.lastrowid)
 
     def latest_classification(self, post_id: int) -> Optional[sqlite3.Row]:
-        return self.conn.execute(
+        return self.store.execute(
             "SELECT * FROM classifications WHERE post_id = ? ORDER BY id DESC LIMIT 1",
             (post_id,),
         ).fetchone()
@@ -325,10 +323,11 @@ class Database:
         status: str = "pending",
         auto_approved: bool = False,
     ) -> int:
-        with self.tx() as conn:
-            cur = conn.execute(
-                "INSERT INTO drafts (post_id, text, resource_id, resource_url, warnings, "
-                " model, status, auto_approved, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        with self.tx() as store:
+            return store.insert(
+                "drafts",
+                ("post_id", "text", "resource_id", "resource_url", "warnings",
+                 "model", "status", "auto_approved", "created_at"),
                 (
                     post_id,
                     draft.text,
@@ -341,16 +340,15 @@ class Database:
                     iso(utcnow()),
                 ),
             )
-            return int(cur.lastrowid)
 
     def get_draft(self, draft_id: int) -> Optional[sqlite3.Row]:
-        return self.conn.execute(
+        return self.store.execute(
             "SELECT * FROM drafts WHERE id = ?", (draft_id,)
         ).fetchone()
 
     def get_draft_detail(self, draft_id: int) -> Optional[sqlite3.Row]:
         """A draft joined with its post and latest classification."""
-        return self.conn.execute(
+        return self.store.execute(
             "SELECT d.*, p.platform, p.platform_post_id, p.parent_id, p.parent_title, "
             "       p.kind, p.url AS post_url, p.text AS post_text, p.author_id, "
             "       p.author_name, p.published_at, p.matched_keywords, p.from_target, "
@@ -390,7 +388,7 @@ class Database:
             params.append(platform)
         sql += "ORDER BY d.created_at ASC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
-        return list(self.conn.execute(sql, params).fetchall())
+        return list(self.store.execute(sql, params).fetchall())
 
     def pending_drafts(
         self, limit: int = 50, offset: int = 0, platform: Optional[str] = None
@@ -408,7 +406,7 @@ class Database:
         if platform:
             sql += " AND p.platform = ?"
             params.append(platform)
-        return int(self.conn.execute(sql, params).fetchone()["n"])
+        return int(self.store.execute(sql, params).fetchone()["n"])
 
     def approved_drafts(
         self, platform: Optional[str] = None, limit: int = 20
@@ -426,7 +424,7 @@ class Database:
             params.append(platform)
         sql += "ORDER BY d.reviewed_at ASC, d.id ASC LIMIT ?"
         params.append(limit)
-        return list(self.conn.execute(sql, params).fetchall())
+        return list(self.store.execute(sql, params).fetchall())
 
     def review_draft(
         self,
@@ -482,13 +480,13 @@ class Database:
             params.append(platform)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
-        rows = self.conn.execute(sql, params).fetchall()
+        rows = self.store.execute(sql, params).fetchall()
         return [r["reply_text"] for r in rows if r["reply_text"]]
 
     def recent_draft_texts(self, days: int, limit: int = 200) -> List[str]:
         """Text of drafts awaiting or cleared for review - also must be unique."""
         cutoff = iso(utcnow() - timedelta(days=days))
-        rows = self.conn.execute(
+        rows = self.store.execute(
             "SELECT text, final_text FROM drafts WHERE created_at >= ? "
             "AND status IN ('pending', 'approved', 'posted') ORDER BY id DESC LIMIT ?",
             (cutoff, limit),
@@ -497,7 +495,7 @@ class Database:
 
     def resource_link_ratio(self, window: int = 50) -> float:
         """Share of the last N sent replies that carried an official link."""
-        rows = self.conn.execute(
+        rows = self.store.execute(
             "SELECT resource_url FROM drafts WHERE status = 'posted' "
             "ORDER BY id DESC LIMIT ?",
             (window,),
@@ -523,11 +521,12 @@ class Database:
         dry_run: bool = False,
         error: str = "",
     ) -> int:
-        with self.tx() as conn:
-            cur = conn.execute(
-                "INSERT INTO actions (platform, post_id, draft_id, author_id, action, "
-                " post_url, reply_text, reply_platform_id, reply_url, approver, dry_run, "
-                " error, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        with self.tx() as store:
+            return store.insert(
+                "actions",
+                ("platform", "post_id", "draft_id", "author_id", "action",
+                 "post_url", "reply_text", "reply_platform_id", "reply_url",
+                 "approver", "dry_run", "error", "created_at"),
                 (
                     platform,
                     post_id,
@@ -544,12 +543,11 @@ class Database:
                     iso(utcnow()),
                 ),
             )
-            return int(cur.lastrowid)
 
     def replies_today(self, platform: str) -> int:
         """Replies actually sent on this platform in the trailing 24 hours."""
         cutoff = iso(utcnow() - timedelta(hours=24))
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT COUNT(*) AS n FROM actions WHERE platform = ? "
             "AND action = 'reply_posted' AND dry_run = 0 AND created_at >= ?",
             (platform, cutoff),
@@ -557,7 +555,7 @@ class Database:
         return int(row["n"])
 
     def last_reply_at(self, platform: str):
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT created_at FROM actions WHERE platform = ? "
             "AND action = 'reply_posted' AND dry_run = 0 ORDER BY id DESC LIMIT 1",
             (platform,),
@@ -568,7 +566,7 @@ class Database:
         if not author_id:
             return 0
         cutoff = iso(utcnow() - timedelta(hours=24))
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT COUNT(*) AS n FROM actions WHERE platform = ? AND author_id = ? "
             "AND action = 'reply_posted' AND dry_run = 0 AND created_at >= ?",
             (platform, author_id, cutoff),
@@ -577,7 +575,7 @@ class Database:
 
     def recent_actions(self, limit: int = 100) -> List[sqlite3.Row]:
         return list(
-            self.conn.execute(
+            self.store.execute(
                 "SELECT a.*, p.author_name FROM actions a "
                 "LEFT JOIN posts p ON p.id = a.post_id "
                 "ORDER BY a.id DESC LIMIT ?",
@@ -597,19 +595,19 @@ class Database:
         """Add an author permanently. Returns True if newly added."""
         if not author_id:
             return False
-        with self.tx() as conn:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO do_not_engage "
-                "(platform, author_id, author_name, reason, source, created_at) "
-                "VALUES (?,?,?,?,?,?)",
+        with self.tx() as store:
+            new_id = store.insert_or_ignore(
+                "do_not_engage",
+                ("platform", "author_id", "author_name", "reason", "source",
+                 "created_at"),
                 (platform, author_id, author_name, reason, source, iso(utcnow())),
             )
-            return (cur.rowcount or 0) > 0
+            return new_id is not None
 
     def is_do_not_engage(self, platform: str, author_id: str) -> bool:
         if not author_id:
             return False
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT 1 FROM do_not_engage WHERE platform = ? AND author_id = ?",
             (platform, author_id),
         ).fetchone()
@@ -617,7 +615,7 @@ class Database:
 
     def list_do_not_engage(self) -> List[sqlite3.Row]:
         return list(
-            self.conn.execute(
+            self.store.execute(
                 "SELECT * FROM do_not_engage ORDER BY created_at DESC"
             ).fetchall()
         )
@@ -639,7 +637,7 @@ class Database:
 
     # ------------------------------------------------------ platform health
     def get_health(self, platform: str) -> Dict[str, Any]:
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT * FROM platform_health WHERE platform = ?", (platform,)
         ).fetchone()
         if row is None:
@@ -752,7 +750,7 @@ class Database:
         boundary = shifted.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=8)
         if boundary > now:
             boundary -= timedelta(days=1)
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT COALESCE(SUM(units), 0) AS n FROM quota_usage "
             "WHERE platform = ? AND created_at >= ?",
             (platform, iso(boundary)),
@@ -763,7 +761,7 @@ class Database:
     def review_stats(self, days: int) -> Dict[str, Any]:
         """Human-decision stats. Feeds the auto-post readiness gate."""
         cutoff = iso(utcnow() - timedelta(days=days))
-        row = self.conn.execute(
+        row = self.store.execute(
             "SELECT COUNT(*) AS reviewed, "
             " SUM(CASE WHEN status IN ('approved','posted') THEN 1 ELSE 0 END) AS approved, "
             " SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected, "
@@ -786,14 +784,14 @@ class Database:
         }
 
     def counts_by_state(self) -> Dict[str, int]:
-        rows = self.conn.execute(
+        rows = self.store.execute(
             "SELECT state, COUNT(*) AS n FROM posts GROUP BY state"
         ).fetchall()
         return {r["state"]: int(r["n"]) for r in rows}
 
     def counts_by_category(self, days: int = 7) -> Dict[str, int]:
         cutoff = iso(utcnow() - timedelta(days=days))
-        rows = self.conn.execute(
+        rows = self.store.execute(
             "SELECT category, COUNT(*) AS n FROM classifications "
             "WHERE created_at >= ? GROUP BY category ORDER BY n DESC",
             (cutoff,),

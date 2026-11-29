@@ -16,3 +16,7 @@ requests-oauthlib>=2.0
 
 # Optional web dashboard (alternative to the Telegram reviewer)
 Flask>=3.0
+
+# Postgres, for serverless deployment where the filesystem is ephemeral.
+# Not needed when running locally against SQLite.
+psycopg[binary]>=3.2
