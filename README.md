@@ -14,23 +14,35 @@ official account, never from multiple or fake ones.
 
 ## Read this first
 
-**The Claude model currently configured reaches end-of-life on 30 November 2026.**
+**Claude is currently unreachable. Classification and drafting are broken right now.**
 
-Your Azure resource serves `claude-sonnet-4-5`, which Anthropic is retiring on
-that date. When it stops serving, classification and drafting stop with it —
-collection and the dashboard keep working, but no new drafts appear. I probed
-your resource for `claude-sonnet-4-6`, `claude-sonnet-5`, `claude-opus-4-5` and
-`claude-haiku-4-5` and none are deployed.
+Confirmed by running `python scripts/test_claude_connection.py` on 1 December
+2026: every call returns `404 model: claude-sonnet-4-5`. The deployment
+reached end-of-life on 30 November and has already been removed from your
+Azure resource — this isn't a warning about something upcoming, it has
+already happened. Collection and the dashboard still run; nothing new gets
+classified or drafted until this is fixed.
 
-To fix it, deploy a current model in Azure AI Foundry and change one line in
-`.env`:
+**To fix it:**
 
-```ini
-AZURE_CLAUDE_DEPLOYMENT=<your-new-deployment-name>
-```
+1. In Azure AI Foundry, deploy a current Claude model under your resource
+   (`regtech365-claude-model-resource`) — whatever Anthropic model Foundry
+   currently offers there.
+2. Update one line in `.env`:
+   ```ini
+   AZURE_CLAUDE_DEPLOYMENT=<the-new-deployment-name>
+   ```
+   (and the same variable in your Vercel project's environment settings, if
+   you've deployed there — then redeploy.)
+3. Confirm it's working again:
+   ```bash
+   python scripts/test_claude_connection.py
+   ```
+   It runs three checks — a basic ping, a plain reply, and a structured-output
+   call (the actual shape the agent uses for classifying and drafting) — and
+   tells you plainly which ones pass.
 
-`python -m gbilewatch doctor` warns you about this on every run and counts down
-the days. Nothing else in the project needs to change.
+`python -m gbilewatch doctor` also checks this on every run.
 
 Two smaller things:
 
