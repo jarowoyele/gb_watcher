@@ -1,6 +1,18 @@
 # Drives GbileWatch's poll/dispatch cycle by calling the deployed Vercel
 # endpoints on a schedule.
 #
+# *** PAUSED ***
+# The automatic `schedule:` triggers below are removed, so this workflow no
+# longer fires on its own - no polling, no drafting, no replies are sent.
+# The Vercel deployment itself is untouched and still reachable by hand; this
+# only stops the thing that was calling it every few minutes.
+#
+# To resume: restore the `schedule:` block (see git history on this file, or
+# the commit that paused it) and push to main.
+# To run one cycle by hand in the meantime: open this workflow in the
+# repo's Actions tab and click "Run workflow" (that still works - see
+# `workflow_dispatch` below).
+#
 # Why this instead of vercel.json's native `crons`: Vercel's Hobby plan
 # restricts Cron Jobs to once per day - a `*/15 * * * *` entry fails the
 # deployment outright on Hobby. A plain authenticated HTTP call from GitHub
@@ -22,15 +34,7 @@
 name: GbileWatch schedule
 
 on:
-  schedule:
-    # Poll every 15 minutes - matches collect.poll_interval_minutes in
-    # config/settings.yaml. Keep the two in sync if you change either.
-    - cron: "*/15 * * * *"
-    # Dispatch every 5 minutes - finer than the 3-minute minimum reply gap in
-    # config/settings.yaml, so the gap itself (checked fresh in the function,
-    # against the database) is what actually paces replies, not this cadence.
-    - cron: "*/5 * * * *"
-  workflow_dispatch: {}  # lets you trigger either step manually from the Actions tab
+  workflow_dispatch: {}  # manual only while paused - see the note above
 
 permissions:
   contents: read
